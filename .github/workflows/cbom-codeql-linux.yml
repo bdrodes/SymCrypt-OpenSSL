@@ -1,0 +1,99 @@
+# Builds a CodeQL C/C++ database of SymCrypt-OpenSSL with SymCrypt's headers on the include path, for ciso/cbom's
+# real-world databases (#1714). Runs in the fork bdrodes/SymCrypt-OpenSSL as .github/workflows/cbom-codeql-linux.yml,
+# on a cbom-build-* branch pointed at the upstream commit; see tools/realworld_dbs/README.md.
+# Why: upstream's code-scanning database (build-mode none) was extracted without SymCrypt's headers, so every SymCrypt
+# function was implicitly declared, 121 files had compiler errors and only 131 SymCrypt calls survived (#1714
+# c62106782). SymCrypt-OpenSSL's CMake takes SYMCRYPT_ROOT_DIR (its inc/ on the include path) and the library.
+# SymCrypt is built and packaged first, outside the source root and before CodeQL's init, so only SymCrypt-OpenSSL's
+# own compilations are traced; SymCrypt's headers are extracted as included files outside the source root.
+name: cbom-codeql-linux
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['cbom-build-*']
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+env:
+  # The SymCrypt commit of ciso/cbom's library database /workspaces/dbs/symcrypt/cpp (v103.13.1).
+  SYMCRYPT_COMMIT: 4862cabd16a90f1bea8cd98dcfb0399b3196debd
+  # SymCryptProvider's CMakeLists.txt asks for OpenSSL 3.5 or later; the runner has 3.0. 3.5.9 is the 3.5 LTS release
+  # current when upstream's commit was made (2026-09-29, before 2026-11-18).
+  OPENSSL_TAG: openssl-3.5.9
+
+jobs:
+  codeql:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build and package SymCrypt (not traced, outside the source root)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone -q https://github.com/microsoft/SymCrypt "$RUNNER_TEMP/symcrypt-src"
+          cd "$RUNNER_TEMP/symcrypt-src"
+          git checkout -q "$SYMCRYPT_COMMIT"
+          git submodule update --init 3rdparty/jitterentropy-library
+          python -m pip install -q -r scripts/requirements.txt
+          python scripts/build.py cmake bld --config Release
+          python scripts/package.py bld amd64 Release generic "$RUNNER_TEMP/symcrypt" --no-archive
+          find "$RUNNER_TEMP/symcrypt" -maxdepth 2 | sort
+          test -f "$RUNNER_TEMP/symcrypt/inc/symcrypt.h"
+          test -f "$RUNNER_TEMP/symcrypt/inc/symcrypt_internal_shared.inc"
+          ls "$RUNNER_TEMP/symcrypt/lib/"libsymcrypt.so*
+
+      - name: Build OpenSSL 3.5 (not traced, outside the source root)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone -q --depth 1 -b "$OPENSSL_TAG" https://github.com/openssl/openssl "$RUNNER_TEMP/openssl-src"
+          cd "$RUNNER_TEMP/openssl-src"
+          ./Configure --prefix="$RUNNER_TEMP/openssl" --libdir=lib --openssldir="$RUNNER_TEMP/openssl/ssl" shared no-tests no-docs
+          make -s -j 4 build_sw
+          make -s install_sw
+          LD_LIBRARY_PATH="$RUNNER_TEMP/openssl/lib" "$RUNNER_TEMP/openssl/bin/openssl" version
+
+      # CodeQL pinned to CLI 2.27.6, the version ciso/cbom's codespaces and CI run (docs/lanes.yml gh_codeql_version).
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+          tools: https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.6/codeql-bundle-linux64.tar.gz
+
+      - name: Build SymCrypt-OpenSSL (traced)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # KEYSINUSE_ENABLED adds the provider's KeysInUse logging and test/KeysInUseTest: off by default, and upstream's
+          # build-mode-none database had their files. Two engine files stay out: e_scossl_pkey_meths.c is built for
+          # OpenSSL 1.x only, and e_scossl_sshkdf.c (SCOSSL_SSHKDF) includes OpenSSL's internal crypto/evp.h, which no
+          # installed OpenSSL has (SymCryptEngine/static/CMakeLists.txt). The provider's SSH-KDF,
+          # SymCryptProvider/src/kdf/p_scossl_sshkdf.c, is built.
+          cmake -S . -B bld -DCMAKE_BUILD_TYPE=Release -DSYMCRYPT_ROOT_DIR="$RUNNER_TEMP/symcrypt" \
+            -DSYMCRYPT_LIBRARY="$RUNNER_TEMP/symcrypt/lib/libsymcrypt.so" -DOPENSSL_ROOT_DIR="$RUNNER_TEMP/openssl" \
+            -DKEYSINUSE_ENABLED=1
+          cmake --build bld -j 4 2>&1 | tee "$RUNNER_TEMP/build.log"
+          if grep -n 'implicit declaration of function .SymCrypt' "$RUNNER_TEMP/build.log"; then
+            echo "SymCrypt functions are still implicitly declared"; exit 1
+          fi
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: cbom-linux
+          upload-database: true
+
+      - name: Keep the database as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeql-db-cpp
+          path: ${{ runner.temp }}/codeql_databases/cpp
+          retention-days: 14
