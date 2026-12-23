@@ -48,7 +48,7 @@ jobs:
           cat > "$RUNNER_TEMP/select.sh" <<'SELECT'
           #!/usr/bin/env bash
           # Keeps one SymCrypt program's sources in the tree at $1 and deletes the other programs' .c and .cpp files (ciso/cbom
-          # #3963). Headers, lib/ and lib_plus/ stay: every module and test program links the library. Usage: select.sh <root> <name>
+          # #3963). Headers, lib/ and lib_plus/ always stay. Usage: select.sh <root> <name>
           set -euo pipefail
           cd "$1"
           P=modules/posix; W=modules/windows; U=unittest; L=unittest/lib
