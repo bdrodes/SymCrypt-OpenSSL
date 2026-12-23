@@ -1,0 +1,100 @@
+# Builds one CodeQL C/C++ database per SymCrypt program, for ciso/cbom's real-world databases (#3963, #1714). Runs in the
+# fork bdrodes/SymCrypt-OpenSSL, on a branch that holds only this file; see tools/realworld_dbs/README.md.
+# Why: SymCrypt's repository holds six platform modules and about ten test programs that define the same functions
+# (SymCryptRandom, SymCryptCallbackAlloc, SymCryptFatal, main, ...). GitHub's scan extracts them without a build into one
+# database, where each such function has several bodies, and CodeQL builds no IR for a function with several bodies.
+# Each job deletes the other programs' .c and .cpp files and extracts the rest exactly as GitHub's scan does: no build,
+# the same commit and the same source root, so paths and lines are the old database's. The job `all` deletes nothing.
+name: cbom-symcrypt-programs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['cbom-symcrypt-programs-*']
+
+permissions:
+  contents: read
+
+env:
+  SYMCRYPT_COMMIT: 4862cabd16a90f1bea8cd98dcfb0399b3196debd   # v103.13.1, the old database's commit
+  ROOT: /home/runner/work/SymCrypt/SymCrypt                   # its sourceLocationPrefix
+
+jobs:
+  codeql:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [all, posix, oe-full, optee, windows, unittest-posix, unittest-windows, testmodule, plus-testmodule, kernel-testmodule]
+    steps:
+      # CodeQL pinned to CLI 2.27.6, the version ciso/cbom's codespaces and CI run (docs/lanes.yml gh_codeql_version).
+      - name: Get CodeQL
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 3 https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.6/codeql-bundle-linux64.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/codeql/codeql" version --format=terse
+          echo "image $ImageOS $ImageVersion"; gcc --version | head -1
+
+      # No submodules, as in GitHub's scan.
+      - name: Get SymCrypt
+        run: |
+          set -euo pipefail
+          mkdir -p "$ROOT"; cd "$ROOT"; git init -q .
+          git fetch -q --depth 1 https://github.com/microsoft/SymCrypt.git "$SYMCRYPT_COMMIT"
+          git checkout -q FETCH_HEAD; git log -1 --format='%H %cI %s'
+
+      - name: Keep one program
+        run: |
+          cat > "$RUNNER_TEMP/select.sh" <<'SELECT'
+          #!/usr/bin/env bash
+          # Keeps one SymCrypt program's sources in the tree at $1 and deletes the other programs' .c and .cpp files (ciso/cbom
+          # #3963). Headers, lib/ and lib_plus/ stay: every module and test program links the library. Usage: select.sh <root> <name>
+          set -euo pipefail
+          cd "$1"
+          P=modules/posix; W=modules/windows; U=unittest; L=unittest/lib
+          case "$2" in
+            all) exit 0 ;;                              # the old layout: everything in one database
+            posix)                                      # libsymcrypt.so (modules/posix/generic/CMakeLists.txt); gen is its own program
+              keep="$P/common/module.c $P/common/rng.c $P/common/integrity.c $P/common/callbacks_pthread.c $P/common/optional $P/generic gen" ;;
+            oe-full)                                    # modules/posix/oe_full/CMakeLists.txt; the benchmark is its own program
+              keep="$P/common/module.c $P/common/rng.c $P/common/integrity.c $P/common/callbacks_pthread.c $P/common/optional/module_posixUserMode.c $P/oe_full test" ;;
+            optee)                                      # modules/posix/optee/CMakeLists.txt and its link test
+              keep="$P/common/module.c $P/common/rng.c $P/common/nointegrity.c $P/common/callbacks_singlethreaded.c $P/optee $U/module_optee_link" ;;
+            windows)                                    # symcrypt.dll and symcryptk; the NuGet test and the user-mode wrapper are programs of their own
+              keep="$W nuget $U/module_windows_sys_um" ;;
+            unittest-posix)                             # unittest/lib/CMakeLists.txt without WIN32, and unittest/exe_posix
+              keep="$U/exe_posix $L"
+              drop="$L/rsa32_* $L/capi_* $L/cng_* $L/msbignum_implementations.cpp $L/testIEEE802_11SaeCustom.cpp $L/env_windowsSymCryptUnittest.cpp $L/main_exe_common_windows.cpp $L/main_sys_common.cpp $L/test_module.cpp" ;;
+            unittest-windows)                           # unittest/lib/CMakeLists.txt with WIN32, and the four Windows executables
+              keep="$U/exe_test $U/exe_legacy $U/exe_Win7nLater $U/exe_Win8_1nLater $L"
+              drop="$L/openssl_* $L/libcrux_* $L/testInterop.cpp $L/env_linuxSymCryptUnittest.cpp $L/main_sys_common.cpp $L/test_module.cpp" ;;
+            testmodule)                                 # symcrypttestmodule; main_sys_common.cpp is in no project
+              keep="$L/test_module.cpp $L/main_sys_common.cpp $L/selftestFuncList.cpp" ;;
+            plus-testmodule) keep="$U/module_plus" ;;   # unittest/module_plus/CMakeLists.txt
+            kernel-testmodule) keep="$U/module_windows_sys_km" ;; # unittest/module_windows_sys_km
+            *) echo "unknown program $2" >&2; exit 2 ;;
+          esac
+          find modules unittest gen test nuget -type f \( -name '*.c' -o -name '*.cpp' \) | sort > "${TMPDIR:-/tmp}/all.txt"
+          for k in $keep; do [ -e "$k" ] || { echo "missing: $k" >&2; exit 3; }; find "$k" -type f \( -name '*.c' -o -name '*.cpp' \); done | sort -u > "${TMPDIR:-/tmp}/keep.txt"
+          for d in ${drop:-}; do [ -e "$d" ] || { echo "missing: $d" >&2; exit 3; }; echo "$d"; done | sort -u > "${TMPDIR:-/tmp}/drop.txt"
+          comm -23 "${TMPDIR:-/tmp}/keep.txt" "${TMPDIR:-/tmp}/drop.txt" > "${TMPDIR:-/tmp}/final.txt"
+          comm -23 "${TMPDIR:-/tmp}/all.txt" "${TMPDIR:-/tmp}/final.txt" | tr '\n' '\0' | xargs -0 rm -f
+          echo "$2: kept $(wc -l < "${TMPDIR:-/tmp}/final.txt") of $(wc -l < "${TMPDIR:-/tmp}/all.txt") program source files"
+          SELECT
+          bash "$RUNNER_TEMP/select.sh" "$ROOT" "${{ matrix.program }}"
+
+      - name: Extract
+        run: |
+          set -euo pipefail
+          GITHUB_SHA="$SYMCRYPT_COMMIT" "$RUNNER_TEMP/codeql/codeql" database create "$RUNNER_TEMP/db/cpp" --language=cpp \
+            --build-mode=none --source-root="$ROOT" --threads=0 > "$RUNNER_TEMP/create.log" 2>&1 || { tail -60 "$RUNNER_TEMP/create.log"; exit 1; }
+          tail -5 "$RUNNER_TEMP/create.log"; cat "$RUNNER_TEMP/db/cpp/codeql-database.yml"
+          cd "$RUNNER_TEMP/db/cpp"; unzip -l src.zip | grep -cE '\.(c|cpp)$'; rm -rf log results; du -sh .
+          tar -C "$RUNNER_TEMP/db" -czf "$RUNNER_TEMP/${{ matrix.program }}.tgz" cpp; sha256sum "$RUNNER_TEMP/${{ matrix.program }}.tgz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: symcrypt-${{ matrix.program }}
+          path: ${{ runner.temp }}/${{ matrix.program }}.tgz
+          compression-level: 0
+          retention-days: 14
