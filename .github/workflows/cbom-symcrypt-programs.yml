@@ -2,7 +2,7 @@
 # fork bdrodes/SymCrypt-OpenSSL, on a branch that holds only this file; see tools/realworld_dbs/README.md.
 # Why: SymCrypt's repository holds six platform modules and about ten test programs that define the same functions
 # (SymCryptRandom, SymCryptCallbackAlloc, SymCryptFatal, main, ...). GitHub's scan extracts them without a build into one
-# database, where each such function has several bodies, and CodeQL builds no IR for a function with several bodies.
+# database, where each such function has several bodies at different places, and CodeQL builds no IR for such a function.
 # Each job deletes the other programs' .c and .cpp files and extracts the rest exactly as GitHub's scan does: no build,
 # the same commit and the same source root, so paths and lines are the old database's. The job `all` deletes nothing.
 name: cbom-symcrypt-programs
