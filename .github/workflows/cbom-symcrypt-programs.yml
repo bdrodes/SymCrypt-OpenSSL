@@ -21,7 +21,7 @@ env:
 
 jobs:
   codeql:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest   # the image GitHub's scan ran on: GCC 15 and Clang 21 headers
     strategy:
       fail-fast: false
       matrix:
